@@ -18,6 +18,12 @@ static NSString *str_or_empty(const char *s) {
 static void _audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *data) {
     if (!data || !data->data || data->data_len <= 0) return;
     @autoreleasepool {
+        if (data->ct == 8) {
+            /* mirroring: delay sound and picture alike (each side keeps adapting to its
+               own needs; both use the larger of the two) */
+            [AUDIO(cls) setMinimumTargetMs:[VIDEO(cls) ownLatencyMs]];
+            [VIDEO(cls) setMinimumLatencyMs:[AUDIO(cls) ownTargetMs]];
+        }
         [AUDIO(cls) decode:data->data length:(size_t)data->data_len ct:data->ct ntpLocal:data->ntp_time_local];
     }
 }

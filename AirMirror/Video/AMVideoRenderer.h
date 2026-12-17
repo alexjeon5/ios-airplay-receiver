@@ -42,6 +42,11 @@ NS_ASSUME_NONNULL_BEGIN
              ntpLocal:(uint64_t)ntpLocal ntpRemote:(uint64_t)ntpRemote;
 /// Present frames paced by their timestamps (YES) or as soon as they arrive (NO).
 @property BOOL smoothing;
+/// A/V coupling: the audio jitter buffer's own target. The smoothing latency becomes
+/// max(own latency, this, capped at 300 ms) while it keeps being refreshed.
+- (void)setMinimumLatencyMs:(double)ms;
+/// The smoothing latency the video itself needs (ms; 0 when smoothing is off).
+- (double)ownLatencyMs;
 /// Drops queued frames and waits for the next keyframe (video_flush).
 - (void)flush;
 /// Forgets the format and clears the picture (session ended / reset).

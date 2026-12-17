@@ -30,6 +30,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)stop;
 - (AMAudioStats *)stats;
 
+/// A/V coupling (mirroring): the video jitter buffer's own latency. The audio target
+/// becomes max(own target, this) so sound and picture are delayed alike.
+- (void)setMinimumTargetMs:(double)ms;
+/// The audio jitter buffer's own adaptive target (ms), for the video side of the coupling.
+- (double)ownTargetMs;
+
 /// Tests only (tests/audio_jitter_test.m): run the engine in offline manual-rendering
 /// mode so a test drives the output clock itself. Call before the first packet.
 - (void)enableManualRenderingForTesting;

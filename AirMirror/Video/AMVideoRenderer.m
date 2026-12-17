@@ -55,8 +55,11 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
     BOOL _smoothing;
     double _curMin, _prevMin;           // min(arrival - sender ts) in the current / previous 2 s bucket
     double _bucketStart;
-    double _latency;                    // seconds
+    double _latency;                    // own adaptive latency, seconds
+    double _minLatency, _minLatencyAt;  // A/V coupling: audio's own target (s) and when it was set
+    _Atomic double _ownLatencyMs;
     double _lastLatencyChange;
+    double _effLatency;                 // latency in use (after A/V coupling), seconds
     NSUInteger _late;
     // arrival diagnostics (5 s windows, logged)
     double _lastArrival, _diagStart, _diagMaxGap, _lastMaxGap;
@@ -105,7 +108,21 @@ static double am_host_now(void) {
     _curMin = _prevMin = INFINITY;
     _bucketStart = 0;
     _latency = kLatencyMin;
+    _effLatency = kLatencyMin;
     _lastLatencyChange = 0;
+    atomic_store(&_ownLatencyMs, 0);
+}
+
+- (void)setMinimumLatencyMs:(double)ms {
+    double now = am_host_now();
+    os_unfair_lock_lock(&_lock);
+    _minLatency = ms / 1000.0;
+    _minLatencyAt = now;
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (double)ownLatencyMs {
+    return atomic_load(&_ownLatencyMs);
 }
 
 - (BOOL)smoothing {
@@ -140,7 +157,10 @@ static double am_host_now(void) {
     } else if (off < _curMin) {
         _curMin = off;
     }
-    double pts = sender + fmin(_curMin, _prevMin) + _latency;
+    double latency = _latency;
+    if (now - _minLatencyAt < 1.0 && _minLatency > latency) latency = fmin(_minLatency, kLatencyMax);
+    _effLatency = latency;
+    double pts = sender + fmin(_curMin, _prevMin) + latency;
     if (pts < now) {
         // arrived after its slot: show it now and give the buffer more room
         _late++;
@@ -154,6 +174,7 @@ static double am_host_now(void) {
         _latency = fmax(kLatencyMin, _latency - kLatencyDown);
         _lastLatencyChange = now;
     }
+    atomic_store(&_ownLatencyMs, _latency * 1000);
     return pts;
 }
 
@@ -171,7 +192,7 @@ static double am_host_now(void) {
         am_log(AMLogLevelInfo, "video 5s: %lu frames (%.1f fps), max gap %.0f ms, gaps>100ms %lu, late %lu, smoothing %s%.0f ms",
                (unsigned long)_diagFrames, _diagFrames / (now - _diagStart), _diagMaxGap * 1000,
                (unsigned long)_diagLongGaps, (unsigned long)_diagLate, _smoothing ? "" : "off/",
-               _smoothing ? _latency * 1000 : 0);
+               _smoothing ? _effLatency * 1000 : 0);
         _lastMaxGap = _diagMaxGap; _lastLongGaps = _diagLongGaps;
         _diagStart = now; _diagFrames = 0; _diagMaxGap = 0; _diagLongGaps = 0; _diagLate = 0;
     }
@@ -362,7 +383,7 @@ static double am_host_now(void) {
     s.fps = _fps; s.bitrateKbps = _kbps;
     s.frames = _frames; s.dropped = _dropped;
     s.paused = _paused;
-    s.latencyMs = _smoothing ? _latency * 1000 : 0;
+    s.latencyMs = _smoothing ? _effLatency * 1000 : 0;
     s.late = _late;
     s.maxGapMs = _lastMaxGap * 1000;
     s.longGaps = _lastLongGaps;

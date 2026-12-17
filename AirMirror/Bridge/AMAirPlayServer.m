@@ -200,6 +200,8 @@ static NSString *const kPairedKey = @"am.pairedClients";
 - (void)startOnQueue:(AMServerConfig *)cfg {
     _config = cfg;
     atomic_fetch_add(&_generation, 1);
+    [_video reset];   // also clears a display layer interrupted while the app was in the background
+    [self logInterfaces];
     [self setState:AMServerStateStarting message:[NSString stringWithFormat:@"starting AirPlay receiver \"%@\"", cfg.name]];
 
     memset(&_ctx, 0, sizeof(_ctx));
@@ -289,6 +291,22 @@ static NSString *const kPairedKey = @"am.pairedClients";
 
     [self setState:(e1 && e2) ? AMServerStateFailed : AMServerStateRunning
            message:(e1 && e2) ? @"service advertisement failed" : @"ready for Screen Mirroring"];
+}
+
+/* UxPlay logs each client's local address with its zone index ("fe80::...%20"); this
+   maps the indices to names, e.g. to tell Wi-Fi (en0) from AWDL (awdl0/llw0). */
+- (void)logInterfaces {
+    struct if_nameindex *list = if_nameindex();
+    if (!list) return;
+    NSMutableArray *parts = [NSMutableArray array];
+    for (struct if_nameindex *i = list; i->if_index != 0; i++) {
+        const char *n = i->if_name;
+        if (!strncmp(n, "en", 2) || !strncmp(n, "awdl", 4) || !strncmp(n, "llw", 3) || !strncmp(n, "bridge", 6)) {
+            [parts addObject:[NSString stringWithFormat:@"%s=%u", n, i->if_index]];
+        }
+    }
+    if_freenameindex(list);
+    am_log(AMLogLevelInfo, "network interfaces: %s", [parts componentsJoinedByString:@" "].UTF8String);
 }
 
 - (void)stopOnQueue {

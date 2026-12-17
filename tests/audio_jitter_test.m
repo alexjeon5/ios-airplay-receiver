@@ -9,6 +9,9 @@
 // buffer should stop underrunning once its target has grown past the stall length.
 // From 7 s to 9 s no packets are sent at all (the iPhone sends nothing while no app
 // plays sound): resuming after that must not count as an underrun or grow the target.
+// The first 0.6 s of packets arrive together at t = 0.6 s (packets pile up while the
+// audio session starts): the backlog must be cut so that the queue settles near the
+// target (at most target + the 60 ms mirroring headroom) instead of target + backlog.
 //   tests/run_audio_selftest.sh jitter
 #import <Foundation/Foundation.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -63,12 +66,14 @@ int main(void) {
         // 1.5 s the ones due in a 180 ms window arrive together at its end (Wi-Fi stall).
         const double period = 480.0 / 44100.0, stallEvery = 1.5, stall = 0.180, step = 0.005;
         NSUInteger next = 0, underrunsAt4s = 0; BOOL marked = NO;
+        AMAudioStats *late115 = nil;
         double rendered = 0;   // output frames rendered so far (fractional accumulator)
         for (double t = 0; t < seconds + 0.5; t += step) {
             [r setTestTime:t];
             while (next < packets.count) {
                 double due = next * period;
                 if (due >= 7.0 && due < 9.0) { next++; continue; }   // silence: packets never sent
+                if (due < 0.6) due = 0.6;                             // start-up backlog
                 double phase = fmod(due, stallEvery);
                 if (due > 1.0 && phase < stall) due += stall - phase;
                 if (due > t) break;
@@ -80,6 +85,7 @@ int main(void) {
             if (n && [r renderForTesting:n]) rendered += n;
             usleep(300);   // let the player's completion handlers (queue accounting) run
             if (!marked && t >= 4.0) { underrunsAt4s = [r stats].underruns; marked = YES; }
+            if (!late115 && t >= 11.5) late115 = [r stats];   // queue while the stream still flows
         }
         AMAudioStats *st = [r stats];
         NSUInteger late = st.underruns - underrunsAt4s;
@@ -87,7 +93,9 @@ int main(void) {
                (unsigned long)st.underruns, (unsigned long)underrunsAt4s, (unsigned long)late, st.targetMs,
                (unsigned long)st.dropped, (unsigned long)st.decodeErrors);
         NSUInteger sent = packets.count - (NSUInteger)(2.0 / period);
-        BOOL ok = late == 0 && st.decodeErrors == 0 && st.packets + 2 >= sent && st.packets <= sent + 2;
+        double excess = late115.bufferedMs - late115.targetMs;
+        printf("queue at 11.5 s: %.0f ms vs target %.0f ms (excess %.0f ms)\n", late115.bufferedMs, late115.targetMs, excess);
+        BOOL ok = late == 0 && st.decodeErrors == 0 && st.packets + 2 >= sent && st.packets <= sent + 2 && excess <= 75;
         printf(ok ? "JITTER TEST PASSED\n" : "JITTER TEST FAILED\n");
         [r stop];
         return ok ? 0 : 1;
