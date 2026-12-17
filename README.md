@@ -116,7 +116,7 @@ cd ios-airplay-receiver && scripts/build_ipa.sh
 
 ```
 external/            git submodules: UxPlay (90adc43), libplist (2.8.1), openssl (3.5.10)
-patches/UxPlay/      UxPlay에 적용할 패치 (현재 없음)
+patches/UxPlay/      UxPlay에 적용할 패치 (0001: 오디오 재전송 대기 제한)
 project.yml          XcodeGen: UxPlayCore(정적 라이브러리) + AirMirror(앱)
 AirMirror/
   Bridge/            ios_raop_callbacks.m   raop_callbacks_t 구현 (C ↔ Objective-C 경계)
@@ -135,8 +135,20 @@ AirMirror/
   `video_set_codec_and_size`는 세션당 한 번만 불리므로, 렌더러가 스트림 안의 파라미터 세트를 보고 format description을 다시 만듭니다.
 - 서비스 광고와 feature 비트는 `uxplay.cpp`의 기본값과 같습니다(H.265는 비트 42, PIN은 비트 27을 함께 켬). 모델은 `AppleTV3,2`로 알립니다.
 
+### 영상 지터 버퍼 (설정 → 영상 → "영상 부드럽게", 기본 켬)
+Wi-Fi는 미러링 프레임을 몰아서 보내는 일이 잦습니다. 도착하는 즉시 그리면 멈칫했다가 빨리 감기듯 보입니다.
+켜 두면 프레임을 `iPhone 캡처 시각 + offset + 지연` 시각에 표시합니다.
+- `offset`은 최근 2~4초 동안 가장 빨리 도착한 프레임의 (도착 시각 − 캡처 시각)입니다. 그래서 두 기기의 시계가 맞을 필요가 없습니다.
+- 지연은 80 ms에서 시작합니다. 슬롯보다 늦게 도착한 프레임이 생기면 20 ms씩 늘리고(최대 300 ms), 20초 동안 늦은 프레임이 없으면 10 ms씩 줄입니다.
+- 끄면 예전처럼 도착 즉시 표시합니다(지연 최소, 끊김 가능).
+- 디버그 오버레이의 `smooth`, `late`, `max gap`, `gaps>100ms`로 상태를 볼 수 있습니다. 로그에는 5초마다 `video 5s:` / `audio 5s:` 요약이 남습니다.
+
+### 오디오 재전송 대기 (`patches/UxPlay/0001`)
+UxPlay는 오디오 패킷 하나를 잃어버리면, 재전송이 올 때까지 뒤 패킷을 최대 256개(AAC-ELD 약 2.8초)까지 붙잡아 둡니다.
+재전송이 늦으면 소리가 그만큼 멈췄다가 한꺼번에 쏟아집니다. 이 패치는 대기를 24개(약 260 ms)로 줄이고, 그 뒤에는 잃어버린 패킷을 건너뜁니다.
+
 ### A/V 동기화와 오디오 버퍼
-영상은 디코딩되는 즉시 표시합니다(`DisplayImmediately`). 음성은 **적응형 지터 버퍼**를 거칩니다.
+음성은 **적응형 지터 버퍼**를 거칩니다.
 Wi-Fi는 영상과 같은 링크를 쓰는 동안 약 11 ms짜리 AirPlay 오디오 패킷을 몰아서 보내는 일이 잦습니다.
 
 | | 시작 목표 | 최대 | 끊길 때 늘리는 양 |
@@ -151,7 +163,7 @@ Wi-Fi는 영상과 같은 링크를 쓰는 동안 약 11 ms짜리 AirPlay 오디
 - 디버그 오버레이의 `buf / target`, `underrun`, `drop`으로 상태를 볼 수 있습니다.
 - `tests/run_audio_selftest.sh jitter`는 1.5초마다 180 ms씩 멈추는 Wi-Fi와 2초 무음 구간을 흉내 내 이 동작을 Mac에서 확인합니다.
 
-음성이 목표 버퍼만큼 영상보다 늦게 나오는 것이 지금 방식의 한계입니다. 양쪽 모두 UxPlay가 주는 `ntp_time_local`을 받고 있으므로, 공통 시계 기준 동기화는 이후 개선 과제입니다.
+영상과 음성은 각자의 버퍼로 지연이 정해지므로 정확히 맞춰지지는 않습니다(보통 수십 ms 차이). 공통 시계 기준 동기화는 이후 개선 과제입니다.
 
 ## 라이선스와 출처
 

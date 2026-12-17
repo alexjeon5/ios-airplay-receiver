@@ -51,6 +51,23 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
     CFAbsoluteTime _windowStart;
     double _fps, _kbps;
     int _width, _height;
+    // smoothing
+    BOOL _smoothing;
+    double _curMin, _prevMin;           // min(arrival - sender ts) in the current / previous 2 s bucket
+    double _bucketStart;
+    double _latency;                    // seconds
+    double _lastLatencyChange;
+    NSUInteger _late;
+    // arrival diagnostics (5 s windows, logged)
+    double _lastArrival, _diagStart, _diagMaxGap, _lastMaxGap;
+    NSUInteger _diagFrames, _diagLongGaps, _lastLongGaps, _diagLate;
+}
+
+static const double kLatencyMin = 0.080, kLatencyMax = 0.300;
+static const double kLatencyUp = 0.020, kLatencyDown = 0.010, kLatencyDownAfter = 20.0;
+
+static double am_host_now(void) {
+    return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
 }
 
 - (instancetype)init {
@@ -64,6 +81,16 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
         _layer.videoGravity = AVLayerVideoGravityResizeAspect;
         _layer.backgroundColor = UIColor.blackColor.CGColor;
         _view = v;
+        // host-clock timebase: smoothed frames carry presentation times on this clock
+        CMTimebaseRef tb = NULL;
+        if (CMTimebaseCreateWithSourceClock(kCFAllocatorDefault, CMClockGetHostTimeClock(), &tb) == noErr) {
+            CMTimebaseSetTime(tb, CMClockGetTime(CMClockGetHostTimeClock()));
+            CMTimebaseSetRate(tb, 1.0);
+            _layer.controlTimebase = tb;
+            CFRelease(tb);
+        }
+        _smoothing = YES;
+        [self resetPacingLocked];
         _waitKeyframe = YES;
         _windowStart = CFAbsoluteTimeGetCurrent();
     }
@@ -72,6 +99,82 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
 
 - (void)dealloc {
     if (_format) CFRelease(_format);
+}
+
+- (void)resetPacingLocked {
+    _curMin = _prevMin = INFINITY;
+    _bucketStart = 0;
+    _latency = kLatencyMin;
+    _lastLatencyChange = 0;
+}
+
+- (BOOL)smoothing {
+    os_unfair_lock_lock(&_lock);
+    BOOL v = _smoothing;
+    os_unfair_lock_unlock(&_lock);
+    return v;
+}
+
+- (void)setSmoothing:(BOOL)smoothing {
+    os_unfair_lock_lock(&_lock);
+    if (_smoothing != smoothing) {
+        _smoothing = smoothing;
+        [self resetPacingLocked];
+        am_log(AMLogLevelInfo, "video smoothing %s", smoothing ? "on" : "off");
+    }
+    os_unfair_lock_unlock(&_lock);
+}
+
+// Presentation time (host clock, s) for a frame that arrived at `now`. _lock held.
+- (double)paceFrameAt:(double)now senderTime:(double)sender {
+    double off = now - sender;
+    if (_bucketStart == 0 || fabs(off - fmin(_curMin, _prevMin)) > 5.0) {
+        // first frame or sender clock jump: restart the estimate
+        _curMin = _prevMin = off;
+        _bucketStart = now;
+        _lastLatencyChange = now;
+    } else if (now - _bucketStart > 2.0) {
+        _prevMin = _curMin;
+        _curMin = off;
+        _bucketStart = now;
+    } else if (off < _curMin) {
+        _curMin = off;
+    }
+    double pts = sender + fmin(_curMin, _prevMin) + _latency;
+    if (pts < now) {
+        // arrived after its slot: show it now and give the buffer more room
+        _late++;
+        _diagLate++;
+        if (now - _lastLatencyChange > 0.5 && _latency < kLatencyMax) {
+            _latency = fmin(kLatencyMax, _latency + kLatencyUp);
+            _lastLatencyChange = now;
+        }
+        pts = now;
+    } else if (now - _lastLatencyChange > kLatencyDownAfter && _latency > kLatencyMin) {
+        _latency = fmax(kLatencyMin, _latency - kLatencyDown);
+        _lastLatencyChange = now;
+    }
+    return pts;
+}
+
+// Arrival-gap diagnostics, logged every 5 s while frames flow. _lock held.
+- (void)noteArrivalAt:(double)now {
+    if (_lastArrival > 0) {
+        double gap = now - _lastArrival;
+        if (gap > _diagMaxGap) _diagMaxGap = gap;
+        if (gap > 0.100) _diagLongGaps++;
+    }
+    _lastArrival = now;
+    _diagFrames++;
+    if (_diagStart == 0) _diagStart = now;
+    if (now - _diagStart >= 5.0) {
+        am_log(AMLogLevelInfo, "video 5s: %lu frames (%.1f fps), max gap %.0f ms, gaps>100ms %lu, late %lu, smoothing %s%.0f ms",
+               (unsigned long)_diagFrames, _diagFrames / (now - _diagStart), _diagMaxGap * 1000,
+               (unsigned long)_diagLongGaps, (unsigned long)_diagLate, _smoothing ? "" : "off/",
+               _smoothing ? _latency * 1000 : 0);
+        _lastMaxGap = _diagMaxGap; _lastLongGaps = _diagLongGaps;
+        _diagStart = now; _diagFrames = 0; _diagMaxGap = 0; _diagLongGaps = 0; _diagLate = 0;
+    }
 }
 
 - (void)setCodecH265:(BOOL)h265 sourceWidth:(int)w sourceHeight:(int)h {
@@ -111,7 +214,8 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
     return YES;
 }
 
-- (void)processAnnexB:(const uint8_t *)data length:(size_t)length h265:(BOOL)h265 ntpLocal:(uint64_t)ntpLocal {
+- (void)processAnnexB:(const uint8_t *)data length:(size_t)length h265:(BOOL)h265
+             ntpLocal:(uint64_t)ntpLocal ntpRemote:(uint64_t)ntpRemote {
     if (!data || length < 5) return;
     am_nal_t nals[64];
     size_t n = am_split_annexb(data, length, nals, 64);
@@ -140,7 +244,9 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
         payloadBytes += 4 + nals[i].n;
     }
 
+    double arrival = am_host_now();
     os_unfair_lock_lock(&_lock);
+    if (hasVCL) [self noteArrivalAt:arrival];
     BOOL haveFormat = [self updateFormatH265:h265 vps:vps sps:sps pps:pps];
     if (!haveFormat || !hasVCL || payloadBytes == 0) {
         if (hasVCL) _dropped++;
@@ -188,7 +294,9 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
                                                      NULL, 0, payloadBytes, 0, &block);
     if (st != noErr) { free(buf); _dropped++; os_unfair_lock_unlock(&_lock); return; }
 
-    CMSampleTimingInfo timing = { kCMTimeInvalid, CMTimeMake((int64_t)(ntpLocal / 1000), 1000000), kCMTimeInvalid };
+    BOOL paced = _smoothing && ntpRemote != 0;
+    double pts = paced ? [self paceFrameAt:arrival senderTime:ntpRemote / 1e9] : arrival;
+    CMSampleTimingInfo timing = { kCMTimeInvalid, CMTimeMakeWithSeconds(pts, 1000000000), kCMTimeInvalid };
     CMSampleBufferRef sample = NULL;
     size_t sampleSize = payloadBytes;
     st = CMSampleBufferCreateReady(kCFAllocatorDefault, block, _format, 1, 1, &timing, 1, &sampleSize, &sample);
@@ -197,8 +305,8 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
 
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, YES);
     CFMutableDictionaryRef att = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-    // first pass: show frames as soon as they are decoded (lowest latency, see README "A/V sync")
-    CFDictionarySetValue(att, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+    // unpaced: show frames as soon as they are decoded (lowest latency, most judder)
+    if (!paced) CFDictionarySetValue(att, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
     if (!keyframe) CFDictionarySetValue(att, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
 
     [renderer enqueueSampleBuffer:sample];
@@ -226,6 +334,8 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
     _waitKeyframe = YES;
     _waitSince = 0;
     _paused = NO;
+    [self resetPacingLocked];
+    _lastArrival = 0; _diagStart = 0; _diagFrames = 0; _diagMaxGap = 0; _diagLongGaps = 0; _diagLate = 0;
     _width = _height = 0;
     os_unfair_lock_unlock(&_lock);
 }
@@ -252,6 +362,10 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
     s.fps = _fps; s.bitrateKbps = _kbps;
     s.frames = _frames; s.dropped = _dropped;
     s.paused = _paused;
+    s.latencyMs = _smoothing ? _latency * 1000 : 0;
+    s.late = _late;
+    s.maxGapMs = _lastMaxGap * 1000;
+    s.longGaps = _lastLongGaps;
     os_unfair_lock_unlock(&_lock);
     return s;
 }

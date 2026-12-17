@@ -1,0 +1,33 @@
+diff --git lib/raop_buffer.c lib/raop_buffer.c
+index c0b7908..8341e7f 100644
+--- a/lib/raop_buffer.c
++++ b/lib/raop_buffer.c
+@@ -34,6 +34,12 @@
+ #include "byteutils.h"
+ 
+ #define RAOP_BUFFER_LENGTH 256
++/* AirMirror: how many packets may queue up behind a missing one while its resend is
++   awaited. Upstream waits until the whole 256-entry buffer is full (~2.8 s of AAC-ELD,
++   ~2 s of ALAC), so one lost packet whose resend never comes stalls all audio that
++   long and then releases it in a burst. 24 packets is ~260 ms (AAC-ELD) / ~190 ms
++   (ALAC): ample for a LAN resend, short enough for the receiver's jitter buffer. */
++#define RAOP_RESEND_WAIT_PACKETS 24
+ 
+ typedef struct {
+     /* Data available */
+@@ -246,12 +252,12 @@ raop_buffer_dequeue(raop_buffer_t *raop_buffer, unsigned int *length, uint32_t *
+     if (no_resend) {
+         /* If we do no resends, always return the first entry */
+     } else if (!entry->filled) {
+-        /* Check how much we have space left in the buffer */
+-        if (entry_count < RAOP_BUFFER_LENGTH) {
++        /* Wait a bounded number of packets for the resend */
++        if (entry_count < RAOP_RESEND_WAIT_PACKETS) {
+             /* Return nothing and hope resend gets on time */
+             return NULL;
+         }
+-        /* Risk of buffer overrun, return empty buffer */
++        /* Resend did not arrive in time: skip the missing packet */
+     }
+ 
+     /* Update buffer and validate entry */

@@ -17,6 +17,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.dataPort) private var dataPort = 6000
     @AppStorage(SettingsKey.debugOverlay) private var debugOverlay = false
     @AppStorage(SettingsKey.debugLog) private var debugLog = false
+    @AppStorage(SettingsKey.videoSmoothing) private var videoSmoothing = true
     @State private var confirmForget = false
 
     var body: some View {
@@ -51,10 +52,11 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     Toggle("H.265 (HEVC) 허용", isOn: $h265Enabled)
+                    Toggle("영상 부드럽게 (지터 버퍼)", isOn: $videoSmoothing)
                 } header: {
                     Text("영상")
                 } footer: {
-                    Text("iPhone에 알려 주는 상한값입니다. 실제 해상도는 iPhone 화면 비율에 맞춰 iPhone이 정합니다. 4K는 H.265가 켜져 있어야 합니다.")
+                    Text("해상도·fps는 iPhone에 알려 주는 상한값이고, 실제 해상도는 iPhone이 화면 비율에 맞춰 정합니다. 4K는 H.265가 필요합니다. '영상 부드럽게'는 Wi-Fi에서 몰려 오는 프레임을 80~300 ms 늦춰 고르게 보여 줍니다. 끄면 지연은 가장 낮지만 끊겨 보일 수 있습니다.")
                 }
 
                 Section {

@@ -1,8 +1,12 @@
 #import "AMVideoSelfTest.h"
 #import "AMLog.h"
 #import <VideoToolbox/VideoToolbox.h>
+#import <CoreMedia/CoreMedia.h>
 #import <CoreGraphics/CoreGraphics.h>
 
+// Frames carry their real capture time as the sender timestamp (as an iPhone does), and
+// every 1.5 s the frames of a 150 ms window are held back and delivered in one burst,
+// like Wi-Fi does under load, to exercise the smoothing jitter buffer.
 typedef struct { int w, h; BOOL hevc; int frames; } am_phase_t;
 
 @implementation AMVideoSelfTest {
@@ -10,12 +14,15 @@ typedef struct { int w, h; BOOL hevc; int frames; } am_phase_t;
     dispatch_queue_t _queue;
     volatile BOOL _cancelled;
     NSUInteger _fed, _encodeErrors;
+    NSMutableArray *_held;   // frames held back during a simulated Wi-Fi stall
+    double _phaseStart;
 }
 
 - (instancetype)initWithRenderer:(AMVideoRenderer *)renderer {
     if ((self = [super init])) {
         _renderer = renderer;
         _queue = dispatch_queue_create("com.hanggok.airmirror.selftest", DISPATCH_QUEUE_SERIAL);
+        _held = [NSMutableArray array];
     }
     return self;
 }
@@ -100,15 +107,17 @@ static CVPixelBufferRef am_frame(int w, int h, int i) {
             if (p == 2) [self->_renderer reset];   // codec switch = new session, like UxPlay
             AMVideoStats *before = [self->_renderer stats];
             self->_fed = 0; self->_encodeErrors = 0;
+            [self->_held removeAllObjects];
             NSString *r = [self runPhase:ph];
             AMVideoStats *after = [self->_renderer stats];
             NSUInteger shown = after.frames - before.frames;
             BOOL ok = r == nil && shown >= (NSUInteger)(ph.frames * 0.9) && after.width == ph.w && after.height == ph.h;
             allOK &= ok;
-            NSString *line = [NSString stringWithFormat:@"%@ %dx%d: %lu/%d frames (encoded %lu, encoder errors %lu, dropped %lu), renderer %ldx%ld %@%@",
+            NSString *line = [NSString stringWithFormat:@"%@ %dx%d: %lu/%d frames (encoded %lu, encoder errors %lu, dropped %lu, late %lu, smoothing %.0f ms), renderer %ldx%ld %@%@",
                               ph.hevc ? @"H.265" : @"H.264", ph.w, ph.h, (unsigned long)shown, ph.frames,
                               (unsigned long)self->_fed, (unsigned long)self->_encodeErrors,
                               (unsigned long)(after.dropped - before.dropped),
+                              (unsigned long)(after.late - before.late), after.latencyMs,
                               (long)after.width, (long)after.height, ok ? @"OK" : @"FAIL", r ? [@" " stringByAppendingString:r] : @""];
             am_log(ok ? AMLogLevelInfo : AMLogLevelError, "video self-test: %s", line.UTF8String);
             [results addObject:line];
@@ -133,10 +142,13 @@ static CVPixelBufferRef am_frame(int w, int h, int i) {
 
     __block BOOL first = YES;
     NSString *error = nil;
+    _phaseStart = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
     for (int i = 0; i < ph.frames && !_cancelled; i++) {
         CVPixelBufferRef pb = am_frame(ph.w, ph.h, i);
         if (!pb) { error = @"(pixel buffer)"; break; }
-        CMTime pts = CMTimeMake(i, 60);
+        // sender timestamp = real capture time on the host clock (an iPhone stamps frames
+        // with its own capture clock the same way)
+        CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
         BOOL hevc = ph.hevc;
         AMVideoRenderer *renderer = _renderer;
         st = VTCompressionSessionEncodeFrameWithOutputHandler(session, pb, pts, kCMTimeInvalid, NULL, NULL,
@@ -154,7 +166,21 @@ static CVPixelBufferRef am_frame(int w, int h, int i) {
                 if (key) first = NO;
                 struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
                 uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-                [renderer processAnnexB:annexb.bytes length:annexb.length h265:hevc ntpLocal:now];
+                double capture = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb));
+                uint64_t sender = (uint64_t)(capture * 1e9);
+                double rel = capture - self->_phaseStart;
+                NSArray *frame = @[annexb, @(sender)];
+                if (rel > 0.5 && fmod(rel, 1.5) < 0.150) {
+                    [self->_held addObject:frame];          // Wi-Fi stall: hold back
+                    return;
+                }
+                for (NSArray *f in self->_held) {           // burst: the held frames, then this one
+                    NSData *d = f[0];
+                    [renderer processAnnexB:d.bytes length:d.length h265:hevc ntpLocal:now ntpRemote:[f[1] unsignedLongLongValue]];
+                    self->_fed++;
+                }
+                [self->_held removeAllObjects];
+                [renderer processAnnexB:annexb.bytes length:annexb.length h265:hevc ntpLocal:now ntpRemote:sender];
                 self->_fed++;
             });
         CVPixelBufferRelease(pb);

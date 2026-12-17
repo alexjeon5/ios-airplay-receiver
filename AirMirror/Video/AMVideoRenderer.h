@@ -6,6 +6,13 @@
 // detected from the in-band parameter sets here and the CMVideoFormatDescription is
 // rebuilt whenever they change. Frames are converted to AVCC (4-byte lengths) and
 // enqueued on an AVSampleBufferDisplayLayer for hardware decoding.
+//
+// Smoothing (default on): Wi-Fi delivers mirroring frames in bursts. Instead of showing
+// each frame the moment it arrives, frames are presented on the layer's host-clock
+// timebase at  sender_timestamp + offset + latency,  where offset is the smallest
+// (arrival - sender_timestamp) seen in the last 2-4 s (so the two devices' clocks never
+// need to agree) and latency adapts: +20 ms when a frame arrives after its slot (max
+// 300 ms), -10 ms after 20 s without late frames (min 80 ms).
 #import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -18,6 +25,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property NSUInteger frames;           // total enqueued
 @property NSUInteger dropped;          // dropped (no format / waiting for keyframe / errors)
 @property BOOL paused;
+@property double latencyMs;            // smoothing delay (0 when smoothing is off)
+@property NSUInteger late;             // frames that arrived after their presentation slot
+@property double maxGapMs;             // largest arrival gap in the last 5 s window
+@property NSUInteger longGaps;         // arrival gaps > 100 ms in the last 5 s window
 @end
 
 @interface AMVideoRenderer : NSObject
@@ -26,7 +37,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// From video_set_codec_and_size (informational; the stream's SPS is authoritative).
 - (void)setCodecH265:(BOOL)h265 sourceWidth:(int)w sourceHeight:(int)h;
 /// From video_process. Thread-safe.
-- (void)processAnnexB:(const uint8_t *)data length:(size_t)length h265:(BOOL)h265 ntpLocal:(uint64_t)ntpLocal;
+/// ntpRemote: the sender's capture timestamp (ns, its own clock) used for smoothing.
+- (void)processAnnexB:(const uint8_t *)data length:(size_t)length h265:(BOOL)h265
+             ntpLocal:(uint64_t)ntpLocal ntpRemote:(uint64_t)ntpRemote;
+/// Present frames paced by their timestamps (YES) or as soon as they arrive (NO).
+@property BOOL smoothing;
 /// Drops queued frames and waits for the next keyframe (video_flush).
 - (void)flush;
 /// Forgets the format and clears the picture (session ended / reset).

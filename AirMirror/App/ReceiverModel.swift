@@ -38,6 +38,7 @@ final class ReceiverModel: NSObject, ObservableObject, AMAirPlayServerDelegate {
     }
 
     private func startServer() {
+        applyRendererSettings()
         let config = AppSettings.makeConfig()
         advertisedName = config.name
         runningConfigKey = AppSettings.key(for: config)
@@ -52,6 +53,7 @@ final class ReceiverModel: NSObject, ObservableObject, AMAirPlayServerDelegate {
     /// Applies changed settings.
     /// Applies changed settings; does nothing (keeps a live session) if nothing changed.
     func restart() {
+        applyRendererSettings()
         guard wantsRunning else { return }
         if AppSettings.key(for: AppSettings.makeConfig()) != runningConfigKey || state == .failed {
             startServer()
@@ -73,6 +75,11 @@ final class ReceiverModel: NSObject, ObservableObject, AMAirPlayServerDelegate {
             self.video.reset()
             self.selfTestResult = (ok ? "통과\n" : "실패\n") + summary
         }
+    }
+
+    /// Settings that apply to the renderers live, without restarting the server.
+    private func applyRendererSettings() {
+        video.smoothing = UserDefaults.standard.bool(forKey: SettingsKey.videoSmoothing)
     }
 
     private func updateIdleTimer() {

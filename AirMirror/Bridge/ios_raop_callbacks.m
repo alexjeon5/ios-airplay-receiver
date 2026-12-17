@@ -32,7 +32,7 @@ static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data
     }
     @autoreleasepool {
         [VIDEO(cls) processAnnexB:data->data length:(size_t)data->data_len h265:data->is_h265
-                         ntpLocal:data->ntp_time_local];
+                         ntpLocal:data->ntp_time_local ntpRemote:data->ntp_time_remote];
     }
 }
 

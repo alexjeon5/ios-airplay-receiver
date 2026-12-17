@@ -15,6 +15,7 @@ enum SettingsKey {
     static let dataPort = "dataPort"
     static let debugOverlay = "debugOverlay"
     static let debugLog = "debugLog"
+    static let videoSmoothing = "videoSmoothing"
 }
 
 enum AppSettings {
@@ -45,6 +46,7 @@ enum AppSettings {
             SettingsKey.dataPort: 6000,
             SettingsKey.debugOverlay: false,
             SettingsKey.debugLog: false,
+            SettingsKey.videoSmoothing: true,
         ])
     }
 

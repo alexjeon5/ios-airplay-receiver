@@ -53,6 +53,9 @@ static const double kSilenceGapSec = 0.5;
     NSUInteger _underruns;
     CFAbsoluteTime _lastAdjust;     // last underrun or shrink
     CFAbsoluteTime _lastPacket;     // arrival time of the previous packet
+    // arrival diagnostics (5 s windows, logged)
+    double _diagStart, _diagMaxGap;
+    NSUInteger _diagPackets, _diagLongGaps, _diagUnderrunsAtStart, _diagDroppedAtStart;
     BOOL _manualForTesting;
     double _testNow;                // test clock (seconds), used instead of the wall clock
     AVAudioPCMBuffer *_testOutput;
@@ -185,6 +188,25 @@ static const double kSilenceGapSec = 0.5;
     double queued = (double)atomic_load(&_queuedFrames);
     double gap = _lastPacket > 0 ? now - _lastPacket : 0;
     _lastPacket = now;
+    // diagnostics: arrival gaps that are not pauses in the sound
+    if (gap <= kSilenceGapSec) {
+        if (gap > _diagMaxGap) _diagMaxGap = gap;
+        if (gap > 0.100) _diagLongGaps++;
+    }
+    _diagPackets++;
+    if (_diagStart == 0) {
+        _diagStart = now;
+        _diagUnderrunsAtStart = _underruns;
+        _diagDroppedAtStart = _dropped;
+    }
+    if (now - _diagStart >= 5.0) {
+        am_log(AMLogLevelInfo, "audio 5s: %lu packets, max gap %.0f ms, gaps>100ms %lu, queue %.0f ms, target %.0f ms, underruns +%lu, dropped +%lu",
+               (unsigned long)_diagPackets, _diagMaxGap * 1000, (unsigned long)_diagLongGaps,
+               (double)atomic_load(&_queuedFrames) / 44.1, _targetMs,
+               (unsigned long)(_underruns - _diagUnderrunsAtStart), (unsigned long)(_dropped - _diagDroppedAtStart));
+        _diagStart = now; _diagPackets = 0; _diagMaxGap = 0; _diagLongGaps = 0;
+        _diagUnderrunsAtStart = _underruns; _diagDroppedAtStart = _dropped;
+    }
     if (_playing && queued <= 0 && gap > kSilenceGapSec) {
         // sound resumed after a pause in the stream: refill quietly
         [_player pause];
@@ -264,6 +286,8 @@ static const double kSilenceGapSec = 0.5;
     _ct = 0; _spf = 0;
     _closed = YES;
     _targetMs = 0;
+    _lastPacket = 0;
+    _diagStart = 0; _diagPackets = 0; _diagMaxGap = 0; _diagLongGaps = 0;
     BOOL wasActive = _sessionActive;
     _sessionActive = NO;
     os_unfair_lock_unlock(&_lock);
