@@ -1,0 +1,138 @@
+name: AirMirror
+options:
+  bundleIdPrefix: com.hanggok
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CLANG_ENABLE_OBJC_ARC: YES
+    GCC_C_LANGUAGE_STANDARD: gnu11
+    # libplist's plist.h has a stale @param; not our code
+    CLANG_WARN_DOCUMENTATION_COMMENTS: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    # signing is done later by AltStore / LiveContainer / Sideloadly
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  # UxPlay lib/ (prepared by scripts/prepare_uxplay.sh into build/uxplay/lib).
+  # renderers/, uxplay.cpp and the internal mdnsd backend are not part of the build;
+  # service discovery uses the Apple dns_sd backend (lib/dns_sd).
+  UxPlayCore:
+    type: library.static
+    platform: iOS
+    sources:
+      - path: build/uxplay/lib
+        excludes:
+          - "mdnsd/**"
+          - "**/CMakeLists.txt"
+          - "**/*.md"
+          - "**/LICENSE*"
+          - "compat.c"   # Windows-only (empty on Apple platforms)
+    dependencies:
+      - framework: Frameworks/OpenSSL.xcframework
+        embed: false
+        link: false
+      - framework: Frameworks/libplist.xcframework
+        embed: false
+        link: false
+    settings:
+      base:
+        PRODUCT_NAME: UxPlayCore
+        USE_HEADERMAP: NO
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/build/uxplay/lib
+          - $(SRCROOT)/build/uxplay/lib/llhttp
+          - $(SRCROOT)/build/uxplay/lib/playfair
+          - $(SRCROOT)/build/uxplay/lib/fairplay_v2
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - PLIST_210
+          - PLIST_230
+          - NOHOLD
+          - $(inherited)
+        # Upstream builds with plain -Wall. These Xcode-only diagnostics fire on
+        # unmodified upstream code (K&R "()" prototypes, 64->32 casts on socket
+        # return values, unused debug variables in playfair, a false-positive
+        # sometimes-uninitialized in playfair/modified_md5.c whose loop bound makes
+        # every branch reachable). Real bugs go to patches/UxPlay instead.
+        GCC_WARN_64_TO_32_BIT_CONVERSION: NO
+        WARNING_CFLAGS:
+          - -Wno-strict-prototypes
+          - -Wno-unused-variable
+          - -Wno-sometimes-uninitialized
+
+  AirMirror:
+    type: application
+    platform: iOS
+    sources:
+      - path: AirMirror
+    dependencies:
+      - target: UxPlayCore
+      - framework: Frameworks/OpenSSL.xcframework
+        embed: false
+      - framework: Frameworks/libplist.xcframework
+        embed: false
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: VideoToolbox.framework
+    info:
+      path: AirMirror/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: AirMirror
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        LSRequiresIPhoneOS: true
+        NSLocalNetworkUsageDescription: AirMirror는 같은 Wi-Fi의 iPhone이 화면 미러링 목록에서 이 기기를 찾고 연결할 수 있도록 로컬 네트워크를 사용합니다.
+        NSBonjourServices:
+          - _airplay._tcp
+          - _raop._tcp
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIStatusBarHidden: true
+        UIRequiresFullScreen: false
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hanggok.airmirror
+        PRODUCT_NAME: AirMirror
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_OBJC_BRIDGING_HEADER: AirMirror/Bridge/AirMirror-Bridging-Header.h
+        # The project-wide header map would expose UxPlay's headers (utils.h, logger.h,
+        # crypto.h ...) as app headers; disable it and list the app folders instead.
+        USE_HEADERMAP: NO
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/AirMirror/**
+        # UxPlay / libplist headers are third-party: treat them as system headers.
+        # plist.h is also reachable through the -I Xcode adds for static library
+        # products, so its K&R prototype / doc-comment diagnostics are silenced too.
+        WARNING_CFLAGS:
+          - -Wno-strict-prototypes
+        SYSTEM_HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/build/uxplay/lib
+          - $(BUILT_PRODUCTS_DIR)/include
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - PLIST_210
+          - PLIST_230
+          - $(inherited)
