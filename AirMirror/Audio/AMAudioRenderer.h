@@ -1,0 +1,31 @@
+// Plays AirPlay audio: AMAudioDecoder (AudioConverter) -> AVAudioPlayerNode -> AVAudioEngine.
+// Called from UxPlay threads (audio_get_format on the RTSP thread, audio_process on the
+// RTP thread); all state is guarded by one lock.
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface AMAudioStats : NSObject
+@property (copy) NSString *codec;          // "ALAC", "AAC-ELD", "—"
+@property double bufferedMs;               // audio queued in the player
+@property NSUInteger packets;
+@property NSUInteger decodeErrors;
+@property NSUInteger dropped;              // packets dropped to bound latency
+@property float volumeDB;
+@end
+
+@interface AMAudioRenderer : NSObject
+/// From raop audio_get_format: ct 2 = ALAC, 4 = AAC-LC, 8 = AAC-ELD.
+- (void)configureCodec:(int)ct framesPerPacket:(int)spf usingScreen:(BOOL)usingScreen;
+/// From raop audio_process. ntpLocal: local CLOCK_REALTIME ns at which the client wants it played.
+- (void)decode:(const uint8_t *)data length:(size_t)length ct:(int)ct ntpLocal:(uint64_t)ntpLocal;
+/// AirPlay volume in dB: -144 = mute, otherwise -30 ... 0.
+- (void)setVolumeDB:(float)db;
+/// Drops queued audio (pause / seek / audio_flush).
+- (void)flush;
+/// Stops playback and releases the decoder (connection closed).
+- (void)stop;
+- (AMAudioStats *)stats;
+@end
+
+NS_ASSUME_NONNULL_END
