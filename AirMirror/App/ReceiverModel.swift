@@ -26,11 +26,21 @@ final class ReceiverModel: NSObject, ObservableObject, AMAirPlayServerDelegate {
     private var selfTest: AMVideoSelfTest?
 
     private var wantsRunning = false
+    private var runningConfigKey = ""
 
+    /// Called on every `.active` scene phase. Control Center / Notification Center /
+    /// call banners only go active -> inactive -> active, so an already running server
+    /// is left alone (a restart would drop the mirroring session).
     func start() {
+        if wantsRunning && (state == .running || state == .starting) { return }
         wantsRunning = true
+        startServer()
+    }
+
+    private func startServer() {
         let config = AppSettings.makeConfig()
         advertisedName = config.name
+        runningConfigKey = AppSettings.key(for: config)
         server.start(with: config)
     }
 
@@ -40,8 +50,12 @@ final class ReceiverModel: NSObject, ObservableObject, AMAirPlayServerDelegate {
     }
 
     /// Applies changed settings.
+    /// Applies changed settings; does nothing (keeps a live session) if nothing changed.
     func restart() {
-        if wantsRunning { start() }
+        guard wantsRunning else { return }
+        if AppSettings.key(for: AppSettings.makeConfig()) != runningConfigKey || state == .failed {
+            startServer()
+        }
     }
 
     /// Feeds the renderer a VideoToolbox-encoded H.264 / H.265 stream in UxPlay's

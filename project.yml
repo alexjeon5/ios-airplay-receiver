@@ -118,6 +118,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.hanggok.airmirror
         PRODUCT_NAME: AirMirror
         TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: AirMirror/Bridge/AirMirror-Bridging-Header.h
         # The project-wide header map would expose UxPlay's headers (utils.h, logger.h,
         # crypto.h ...) as app headers; disable it and list the app folders instead.

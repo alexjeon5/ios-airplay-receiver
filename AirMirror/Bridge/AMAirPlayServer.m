@@ -9,6 +9,8 @@
 #include <ifaddrs.h>
 #include <arpa/inet.h>
 #include <net/if.h>
+#include <signal.h>
+#include <stdatomic.h>
 
 /* UxPlay's MISSED_FEEDBACK_LIMIT (uxplay.cpp): the client POSTs /feedback every 2 s */
 static const unsigned kMissedFeedbackLimit = 15;
@@ -115,6 +117,9 @@ static NSString *const kPairedKey = @"am.pairedClients";
 
 @implementation AMAirPlayServer {
     dispatch_queue_t _queue;          // serializes every raop/dnssd lifecycle call
+    dispatch_queue_t _dnsQueue;       // dns_sd socket servicing (see watchDNSServices)
+    dispatch_group_t _dnsGroup;       // outstanding dns_sd sources (cancel handlers leave it)
+    _Atomic unsigned _generation;     // bumped per server start; stale conn_reset callbacks are ignored
     raop_t *_raop;
     dnssd_t *_dnssd;
     ios_callback_ctx_t _ctx;
@@ -132,6 +137,11 @@ static NSString *const kPairedKey = @"am.pairedClients";
 - (instancetype)initWithVideo:(AMVideoRenderer *)video audio:(AMAudioRenderer *)audio {
     if ((self = [super init])) {
         _queue = dispatch_queue_create("com.hanggok.airmirror.server", DISPATCH_QUEUE_SERIAL);
+        _dnsQueue = dispatch_queue_create("com.hanggok.airmirror.dnssd", DISPATCH_QUEUE_SERIAL);
+        _dnsGroup = dispatch_group_create();
+        /* httpd.c writes responses with plain send(): a client that resets its socket
+           would otherwise kill the app with SIGPIPE */
+        signal(SIGPIPE, SIG_IGN);
         _video = video;
         _audio = audio;
         _paired = [NSMutableSet setWithArray:[NSUserDefaults.standardUserDefaults stringArrayForKey:kPairedKey] ?: @[]];
@@ -189,6 +199,7 @@ static NSString *const kPairedKey = @"am.pairedClients";
 
 - (void)startOnQueue:(AMServerConfig *)cfg {
     _config = cfg;
+    atomic_fetch_add(&_generation, 1);
     [self setState:AMServerStateStarting message:[NSString stringWithFormat:@"starting AirPlay receiver \"%@\"", cfg.name]];
 
     memset(&_ctx, 0, sizeof(_ctx));
@@ -208,8 +219,10 @@ static NSString *const kPairedKey = @"am.pairedClients";
     const uint8_t *b = hw.bytes;
     char device_id[18];
     snprintf(device_id, sizeof(device_id), "%02X:%02X:%02X:%02X:%02X:%02X", b[0], b[1], b[2], b[3], b[4], b[5]);
-    /* nohold = 1: a new connection from a client replaces a stale one (reconnects) */
-    if (raop_init2(_raop, 1, device_id, self.keyFilePath.fileSystemRepresentation) != 0) {
+    /* nohold = 0 (uxplay default): with nohold any other device's RTSP request would
+       evict the session in progress (raop.c); a stale session from the same client is
+       cleared by the feedback watchdog instead */
+    if (raop_init2(_raop, 0, device_id, self.keyFilePath.fileSystemRepresentation) != 0) {
         free(_raop); _raop = NULL;
         [self setState:AMServerStateFailed message:@"raop_init2 failed (pairing key)"];
         return;
@@ -284,6 +297,10 @@ static NSString *const kPairedKey = @"am.pairedClients";
     for (int i = 0; i < 2; i++) {
         if (_dnsSources[i]) { dispatch_source_cancel(_dnsSources[i]); _dnsSources[i] = nil; }
     }
+    /* the registrations' sockets are closed by DNSServiceRefDeallocate (in
+       dnssd_unregister_*): wait until every source's cancel handler has run, so no
+       kevent stays registered on an fd number the restart may reuse */
+    dispatch_group_wait(_dnsGroup, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
     if (_dnssd) {
         dnssd_unregister_raop(_dnssd);
         dnssd_unregister_airplay(_dnssd);
@@ -315,7 +332,7 @@ static NSString *const kPairedKey = @"am.pairedClients";
     for (int i = 0; i < 2; i++) {
         int fd = dnssd_get_service_fd(_dnssd, services[i]);
         if (fd < 0) continue;
-        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, _queue);
+        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, _dnsQueue);
         dnssd_t *dnssd = _dnssd;
         int service = services[i];
         __weak dispatch_source_t weakSrc = src;
@@ -326,6 +343,9 @@ static NSString *const kPairedKey = @"am.pairedClients";
                 if (s) dispatch_source_cancel(s);
             }
         });
+        dispatch_group_t group = _dnsGroup;
+        dispatch_group_enter(group);
+        dispatch_source_set_cancel_handler(src, ^{ dispatch_group_leave(group); });
         dispatch_resume(src);
         _dnsSources[i] = src;
     }
@@ -397,22 +417,15 @@ static void am_browse_reply(DNSServiceRef ref, DNSServiceFlags flags, uint32_t i
 }
 
 - (void)resetConnectionsOnQueue {
-    if (!_raop) return;
-    raop_stop_httpd(_raop);
-    [_audio stop];
-    [_video reset];
-    raop_remove_known_connections(_raop);
-    atomic_store(&_ctx.missed_feedback, 0);
-    unsigned short port = raop_get_port(_raop);
-    if (raop_start_httpd(_raop, &port) < 0) {
-        [self setState:AMServerStateFailed message:@"could not restart the HTTP server after a reset"];
-        return;
-    }
-    raop_set_port(_raop, port);
-    am_log(AMLogLevelInfo, "HTTP server restarted on TCP %u", port);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self.delegate server:self mirroringActive:NO];
-    });
+    if (!_raop || !_config) return;
+    /* uxplay.cpp only stops/starts httpd here, but if httpd's thread already died on
+       a select()/accept() error, httpd_start() returns 0 without listening (httpd.c:
+       "running || !joined"). A full stop + start (re-registering DNS-SD) always
+       leaves a listening server. */
+    am_log(AMLogLevelInfo, "resetting the receiver");
+    AMServerConfig *cfg = _config;
+    [self stopOnQueue];
+    [self startOnQueue:cfg];
 }
 
 #pragma mark - callbacks (any thread)
@@ -422,8 +435,12 @@ static void am_browse_reply(DNSServiceRef ref, DNSServiceFlags flags, uint32_t i
 }
 
 - (void)cb_connectionReset:(int)reason {
-    // called on a RAOP thread that raop_stop_httpd would join: hop to the server queue
-    dispatch_async(_queue, ^{ [self resetConnectionsOnQueue]; });
+    // called on a RAOP thread that raop_stop_httpd would join: hop to the server queue,
+    // and ignore it if the server was restarted in the meantime
+    unsigned gen = atomic_load(&_generation);
+    dispatch_async(_queue, ^{
+        if (atomic_load(&self->_generation) == gen) [self resetConnectionsOnQueue];
+    });
 }
 
 - (void)cb_clientName:(NSString *)name model:(NSString *)model {

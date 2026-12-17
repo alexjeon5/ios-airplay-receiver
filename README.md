@@ -1,8 +1,146 @@
 # AirMirror (ios-airplay-receiver)
 
-iPhone의 화면 미러링(AirPlay Mirroring)을 iPad에서 받아 보여주는 개인 사이드로딩용 앱입니다.
-[FDH2/UxPlay](https://github.com/FDH2/UxPlay)의 `lib/`를 iOS로 이식했습니다.
+<img src="AirMirror/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="96" align="right" alt="icon">
 
-작업 중입니다. 빌드·설치 방법은 P6 단계에서 정리합니다.
+iPhone의 **화면 미러링**(제어 센터 → 화면 미러링)을 받아서 iPad에 보여 주는 AirPlay 미러링 수신 앱입니다.
+개인 사이드로딩용(AltStore / LiveContainer / Sideloadly)이고 App Store 배포용이 아닙니다.
 
-License: GPLv3 (see `LICENSE`, `THIRD_PARTY.md`).
+- [FDH2/UxPlay](https://github.com/FDH2/UxPlay)의 C 라이브러리 `lib/`를 iOS로 이식했습니다.
+  ([jqssun/android-airplay-server](https://github.com/jqssun/android-airplay-server)처럼 `lib/`만 빌드하고 `raop_callbacks_t`를 직접 구현합니다.)
+- 영상: H.264 / H.265 → `AVSampleBufferDisplayLayer` (하드웨어 디코딩)
+- 음성: 미러링 AAC-ELD, 오디오 전용 AirPlay(음악 앱 등) ALAC → `AudioConverter` → `AVAudioEngine`
+- 앱이 화면에 떠 있을 때(포그라운드)만 동작합니다.
+
+## 설치
+
+[Releases](https://github.com/alexjeon5/ios-airplay-receiver/releases) 또는
+[Actions → Build IPA](https://github.com/alexjeon5/ios-airplay-receiver/actions/workflows/build-ipa.yml)의 최신 실행에서
+`AirMirror-ipa` 아티팩트(zip 안에 `AirMirror-x.y.z.ipa`)를 받습니다. **서명되지 않은 IPA**이므로 설치 도구가 사용자 Apple ID로 서명합니다.
+
+### AltStore
+1. iPad에 AltStore가 설치되어 있고, AltServer(또는 AltStore의 자체 갱신)가 동작하는 상태여야 합니다.
+2. IPA를 iPad의 파일 앱에 저장합니다(AirDrop, iCloud Drive 등).
+3. AltStore → **My Apps** → 왼쪽 위 **+** → IPA 선택.
+4. 무료 Apple ID는 7일마다 AltStore에서 **Refresh**가 필요합니다.
+
+### LiveContainer
+1. IPA를 파일 앱에 저장합니다.
+2. LiveContainer → **+** → IPA 선택 → 설치 후 실행.
+3. LiveContainer 호스트 앱의 Info.plist에 `_airplay._tcp`, `_raop._tcp`가 이미 선언되어 있어 Bonjour 광고가 허용됩니다(2026-12 기준 LiveContainer 저장소에서 확인).
+   처음 실행할 때 나오는 **로컬 네트워크** 권한 요청은 LiveContainer 이름으로 표시됩니다. 허용해야 합니다.
+
+### Sideloadly (Windows / macOS)
+1. iPad를 USB로 연결하고 Sideloadly에 IPA를 끌어 놓습니다.
+2. Apple ID를 입력하고 **Start**. iPad의 설정 → 일반 → VPN 및 기기 관리에서 개발자를 신뢰합니다.
+
+## 사용법
+
+1. iPad와 iPhone을 **같은 Wi-Fi**에 연결합니다.
+2. iPad에서 AirMirror를 엽니다. 처음 실행할 때 **로컬 네트워크 접근을 허용**합니다.
+   화면에 "수신 대기 중"과 IP 주소가 보이면 준비된 것입니다.
+3. iPhone에서 제어 센터 → **화면 미러링** → **AirMirror**를 고릅니다.
+4. iPhone을 돌리면 iPad 화면도 따라 바뀝니다. 연결을 끊으려면 iPhone에서 "미러링 중단"을 누릅니다.
+5. 음악 앱 같은 앱의 AirPlay 버튼으로 AirMirror를 고르면 오디오만 재생됩니다(앨범 아트 표시).
+
+화면을 한 번 두드리면 오른쪽 위에 **디버그 오버레이 / 로그 / 설정** 버튼이 잠깐 나타납니다.
+
+### 설정
+| 항목 | 설명 |
+|---|---|
+| 서버 이름 | iPhone 목록에 보이는 이름 (기본 AirMirror) |
+| PIN 사용 | 처음 연결하는 기기에 화면의 4자리 PIN 입력 요구. 한 번 페어링한 기기는 기억 |
+| 최대 해상도 / fps | iPhone에 알리는 상한. 실제 해상도는 iPhone이 자기 화면 비율에 맞춰 정함 |
+| H.265 허용 | AirPlay feature bit 42. 끄면 항상 H.264 |
+| 네트워크 포트 | 기본은 UxPlay 고정 포트 TCP 7000/7100, UDP 6000/6001/7011. 겹칠 때만 변경 |
+| 디버그 | fps·비트레이트·코덱·해상도 오버레이, 자세한 로그, **영상 파이프라인 자체 테스트** |
+
+설정 화면을 닫으면 서버가 새 설정으로 다시 시작됩니다.
+
+## 문제 해결
+
+- **iPhone 목록에 AirMirror가 안 보임**
+  - 같은 Wi-Fi인지 확인합니다. 게스트 네트워크나 "AP 격리"가 켜진 공유기는 기기끼리 통신을 막습니다.
+  - iPad 설정 → 개인정보 보호 및 보안 → **로컬 네트워크**에서 AirMirror(또는 LiveContainer)를 켭니다.
+  - 앱 안의 로그에 `DNS-SD self-check: "AirMirror" is visible` 줄이 있으면 광고 자체는 나간 것입니다.
+- **목록에는 보이는데 연결이 실패함**: 로그를 확인합니다(앱의 로그 버튼, 또는 파일 앱 → AirMirror → `airmirror.log`).
+  포트 충돌이면 설정에서 포트를 바꿉니다.
+- **화면이 안 나오거나 멈춤**: 디버그 오버레이의 `frames / dropped`를 봅니다. 설정 → 디버그 → *영상 파이프라인 자체 테스트*로
+  iPad의 H.264/H.265 디코딩과 회전 처리를 AirPlay 없이 따로 확인할 수 있습니다.
+- **암호화 / 프로토콜 오류**: UxPlay README의 "Troubleshooting 6"(feature bit 27, `OLD_PROTOCOL_CLIENT_USER_AGENT_LIST`)과 같은 영역입니다.
+- **앱을 백그라운드로 보내면 끊김**: 의도된 동작입니다. iOS가 백그라운드 앱을 멈추기 때문에 앱이 서버를 내렸다가 돌아오면 다시 올립니다.
+- **시뮬레이터로 테스트할 때**: macOS의 AirPlay 수신기(시스템 설정 → 일반 → AirDrop 및 연속성 → AirPlay 수신기)가 TCP 7000을 쓰고 있으면 충돌합니다.
+  끄거나 포트를 바꿉니다. 그리고 macOS는 **같은 Mac에서 도는 수신기를 화면 미러링 목록에 보여 주지 않으므로**, 미러링 실기 검증은 실제 iPad에서 해야 합니다.
+
+## 지원하지 않는 것
+- DRM 콘텐츠(Apple TV 앱 등): UxPlay와 마찬가지로 복호화할 수 없습니다(소리만 나올 수 있음).
+- AirPlay 동영상 URL 재생(HLS, 유튜브 앱의 AirPlay 버튼 등): 꺼 두었습니다. 이 경우 오디오만 ALAC로 옵니다.
+- 백그라운드 수신.
+
+## 빌드
+
+### GitHub Actions (Mac 없이)
+`main`에 푸시하거나 Actions 탭에서 **Build IPA → Run workflow**를 누르면, GitHub의 macOS 러너가 IPA를 만들어
+`AirMirror-ipa` 아티팩트로 올립니다. `v0.2.0` 같은 태그를 푸시하면 같은 IPA를 Release에도 붙입니다.
+
+```bash
+git tag v0.2.0
+```
+
+```bash
+git push origin v0.2.0
+```
+
+### 로컬 (macOS + Xcode)
+필요한 것: Xcode(iOS 18 이상 SDK), [XcodeGen](https://github.com/yonaskolb/XcodeGen), perl(macOS 기본). Homebrew나 autotools는 없어도 됩니다.
+
+```bash
+git clone --recurse-submodules --shallow-submodules https://github.com/alexjeon5/ios-airplay-receiver.git
+```
+
+```bash
+cd ios-airplay-receiver && scripts/build_ipa.sh
+```
+
+결과물은 `dist/AirMirror-<버전>.ipa`입니다. 단계별로 실행할 수도 있습니다.
+
+| 스크립트 | 하는 일 |
+|---|---|
+| `scripts/build_openssl.sh` | OpenSSL 3.5.10 libcrypto → `Frameworks/OpenSSL.xcframework` (iphoneos arm64, simulator arm64+x86_64) |
+| `scripts/build_libplist.sh` | libplist 2.8.1 → `Frameworks/libplist.xcframework` (autotools 없이 직접 컴파일) |
+| `scripts/prepare_uxplay.sh` | `external/UxPlay/lib`를 `build/uxplay/lib`로 복사하고 `patches/UxPlay/*.patch` 적용 (서브모듈은 건드리지 않음) |
+| `xcodegen generate` | `project.yml` → `AirMirror.xcodeproj` (`.pbxproj`는 커밋하지 않음) |
+| `scripts/build_ipa.sh` | 위 단계 전체 + `xcodebuild archive`(서명 없음) + `Payload/` zip |
+| `tests/run_audio_selftest.sh` | macOS에서 ALAC / AAC-LC / AAC-ELD 디코더 자체 테스트 |
+
+## 구조
+
+```
+external/            git submodules: UxPlay (90adc43), libplist (2.8.1), openssl (3.5.10)
+patches/UxPlay/      UxPlay에 적용할 패치 (현재 없음)
+project.yml          XcodeGen: UxPlayCore(정적 라이브러리) + AirMirror(앱)
+AirMirror/
+  Bridge/            ios_raop_callbacks.m   raop_callbacks_t 구현 (C ↔ Objective-C 경계)
+                     AMAirPlayServer.m      raop_t / dnssd_t 수명 주기, dns_sd 광고, 연결 감시
+                     AMLog.m                앱 내 로그 (링 버퍼 + Documents/airmirror.log)
+  Video/             AMVideoRenderer.m      Annex-B → AVCC, 파라미터 세트 변경 감지, AVSampleBufferDisplayLayer
+                     AMVideoSelfTest.m      VideoToolbox로 만든 스트림으로 렌더러 검증
+  Audio/             AMAudioDecoder.m       AudioConverter (ALAC / AAC-LC / AAC-ELD, 매직 쿠키 직접 생성)
+                     AMAudioRenderer.m      AVAudioEngine + 지터 버퍼
+  App/, UI/          SwiftUI (bridging header로 Objective-C 연결)
+```
+
+- `UxPlayCore` 타깃은 UxPlay `lib/`(llhttp, playfair, fairplay_v2 포함)와 Apple dns_sd 백엔드(`lib/dns_sd`)만 컴파일합니다.
+  `renderers/`, `uxplay.cpp`, 자체 mDNS 구현(`lib/mdnsd`)은 빌드하지 않습니다.
+- `raop_rtp_mirror.c`는 콜백에 **Annex-B**(4바이트 start code)를 넘기고, 코덱 패킷(시작·회전·해상도 변경) 다음 프레임 앞에 SPS/PPS(H.265는 VPS/SPS/PPS)를 붙입니다.
+  `video_set_codec_and_size`는 세션당 한 번만 불리므로, 렌더러가 스트림 안의 파라미터 세트를 보고 format description을 다시 만듭니다.
+- 서비스 광고와 feature 비트는 `uxplay.cpp`의 기본값과 같습니다(H.265는 비트 42, PIN은 비트 27을 함께 켬). 모델은 `AppleTV3,2`로 알립니다.
+
+### A/V 동기화 (1차)
+영상은 디코딩되는 즉시 표시합니다(`DisplayImmediately`). 음성은 짧은 지터 버퍼를 둡니다.
+미러링 AAC-ELD는 60 ms 쌓이면 재생을 시작하고 250 ms를 넘으면 버리며, 오디오 전용 ALAC는 250 ms / 1 s입니다.
+양쪽 모두 UxPlay가 주는 `ntp_time_local`을 받고 있으므로, 공통 시계 기준 동기화는 이후 단계에서 개선할 수 있습니다.
+
+## 라이선스와 출처
+
+GPLv3 (`LICENSE`). UxPlay가 GPLv3이므로 이 앱 전체가 GPLv3입니다. 구성 요소별 라이선스와 참고한 프로젝트는 [THIRD_PARTY.md](THIRD_PARTY.md)에 있습니다.
+AirPlay, iPhone, iPad는 Apple Inc.의 상표이며, 이 프로젝트는 Apple과 관계가 없습니다.

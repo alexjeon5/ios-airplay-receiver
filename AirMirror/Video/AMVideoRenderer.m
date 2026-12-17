@@ -43,6 +43,7 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
     BOOL _formatIsH265;
     NSData *_vps, *_sps, *_pps;          // parameter sets of _format
     BOOL _waitKeyframe;
+    CFAbsoluteTime _waitSince;          // set when waiting after a decoder failure, else 0
     BOOL _paused;
     // stats
     NSUInteger _frames, _dropped, _windowFrames;
@@ -155,13 +156,21 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
                renderer.error.localizedDescription.UTF8String ?: "-");
         [renderer flush];
         _waitKeyframe = YES;
+        _waitSince = CFAbsoluteTimeGetCurrent();
     }
     if (_waitKeyframe && !keyframe) {
-        _dropped++;
-        os_unfair_lock_unlock(&_lock);
-        return;
+        // A new stream always starts with an IDR, but after a mid-stream decoder failure
+        // the iPhone may not send one until it rotates (UxPlay cannot request one):
+        // after 2 s resume with the next frames and let the picture heal.
+        if (!(_waitSince > 0 && CFAbsoluteTimeGetCurrent() - _waitSince > 2.0)) {
+            _dropped++;
+            os_unfair_lock_unlock(&_lock);
+            return;
+        }
+        am_log(AMLogLevelWarning, "video: no keyframe 2 s after a decoder reset, resuming without one");
     }
     _waitKeyframe = NO;
+    _waitSince = 0;
 
     // AVCC: 4-byte big-endian length + NAL, parameter sets / AUDs removed
     uint8_t *buf = malloc(payloadBytes);
@@ -205,6 +214,7 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
     os_unfair_lock_lock(&_lock);
     [_layer.sampleBufferRenderer flush];
     _waitKeyframe = YES;
+    _waitSince = 0;
     os_unfair_lock_unlock(&_lock);
 }
 
@@ -214,6 +224,7 @@ static size_t am_split_annexb(const uint8_t *d, size_t len, am_nal_t *out, size_
     if (_format) { CFRelease(_format); _format = NULL; }
     _vps = _sps = _pps = nil;
     _waitKeyframe = YES;
+    _waitSince = 0;
     _paused = NO;
     _width = _height = 0;
     os_unfair_lock_unlock(&_lock);

@@ -1,0 +1,90 @@
+# Builds the unsigned AirMirror IPA on a GitHub-hosted macOS runner, so no Mac is
+# needed. Every push/PR uploads the IPA as a workflow artifact; pushing a tag
+# vX.Y.Z also publishes it as a GitHub Release asset.
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # gh release create (tags only)
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Dependency cache key
+        id: deps
+        run: |
+          subs=$(git submodule status external/openssl external/libplist | awk '{print $1}' | tr -d '+-' | paste -sd- -)
+          scripts=$(cat scripts/common.sh scripts/build_openssl.sh scripts/build_libplist.sh | shasum | cut -c1-12)
+          xcode=$(xcodebuild -version | head -1 | tr -d ' ')
+          echo "key=deps-$xcode-$subs-$scripts" >> "$GITHUB_OUTPUT"
+
+      - name: Cache OpenSSL / libplist xcframeworks
+        uses: actions/cache@v4
+        with:
+          path: Frameworks
+          key: ${{ steps.deps.outputs.key }}
+
+      - name: Version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "marketing=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build IPA
+        env:
+          MARKETING_VERSION: ${{ steps.ver.outputs.marketing }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: scripts/build_ipa.sh
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build/archive.log
+            build/openssl/**/config.log
+          if-no-files-found: ignore
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirMirror-ipa
+          path: dist/*.ipa
+          if-no-files-found: error
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.ipa \
+            --title "AirMirror $GITHUB_REF_NAME" \
+            --notes "Unsigned IPA for sideloading (AltStore / LiveContainer / Sideloadly). See README for installation."

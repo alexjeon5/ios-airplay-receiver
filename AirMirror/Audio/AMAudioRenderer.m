@@ -32,6 +32,10 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
     float _linearVolume;
     NSUInteger _packets, _errors, _dropped;
     BOOL _sessionActive;
+    // set by -stop (last connection closed). raop.c calls conn_destroy before it joins
+    // the RTP thread, so a late packet must not re-create the decoder / re-activate the
+    // audio session; the next stream's SETUP (audio_get_format) clears it.
+    BOOL _closed;
 }
 
 - (instancetype)init {
@@ -97,6 +101,7 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
 
 - (void)configureCodec:(int)ct framesPerPacket:(int)spf usingScreen:(BOOL)usingScreen {
     os_unfair_lock_lock(&_lock);
+    _closed = NO;
     _usingScreen = usingScreen;
     if (!_decoder || _ct != ct || _spf != spf) {
         _ct = ct; _spf = spf;
@@ -110,6 +115,10 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
 
 - (void)decode:(const uint8_t *)data length:(size_t)length ct:(int)ct ntpLocal:(uint64_t)ntpLocal {
     os_unfair_lock_lock(&_lock);
+    if (_closed) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
     if (!_decoder || _decoder.codec != ct) {
         // audio_get_format is optional on the client side; fall back to the stream's ct
         _ct = ct;
@@ -188,6 +197,7 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
     _player = nil;
     _decoder = nil;
     _ct = 0; _spf = 0;
+    _closed = YES;
     BOOL wasActive = _sessionActive;
     _sessionActive = NO;
     os_unfair_lock_unlock(&_lock);

@@ -70,6 +70,13 @@ enum AppSettings {
         return c
     }
 
+    /// Identity of a configuration, to detect whether a restart is needed.
+    static func key(for c: AMServerConfig) -> String {
+        [c.name, "\(c.pinEnabled)", "\(c.h265Enabled)", "\(c.width)x\(c.height)@\(c.refreshRate)/\(c.maxFPS)",
+         "\(c.fixedPorts)", "\(c.raopPort),\(c.mirrorPort),\(c.timingPort),\(c.controlPort),\(c.dataPort)",
+         "\(c.debugLog)"].joined(separator: "|")
+    }
+
     private static func port(_ d: UserDefaults, _ key: String, _ fallback: Int32) -> Int32 {
         let v = d.integer(forKey: key)
         return (1024...65535).contains(v) ? Int32(v) : fallback
