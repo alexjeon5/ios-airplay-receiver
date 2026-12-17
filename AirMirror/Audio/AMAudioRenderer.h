@@ -33,6 +33,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Tests only (tests/audio_jitter_test.m): run the engine in offline manual-rendering
 /// mode so a test drives the output clock itself. Call before the first packet.
 - (void)enableManualRenderingForTesting;
+/// Tests only: the clock the jitter buffer uses in manual-rendering mode (seconds).
+- (void)setTestTime:(double)seconds;
 /// Tests only: renders `frames` of output (44.1 kHz) in manual-rendering mode.
 - (BOOL)renderForTesting:(AVAudioFrameCount)frames;
 @end

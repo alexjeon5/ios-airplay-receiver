@@ -7,6 +7,8 @@
 // shares the link: steady 10.9 ms packets, but every 1.5 s a 180 ms stall followed by
 // the backlog in one burst. A fixed-size buffer underruns on every stall; the adaptive
 // buffer should stop underrunning once its target has grown past the stall length.
+// From 7 s to 9 s no packets are sent at all (the iPhone sends nothing while no app
+// plays sound): resuming after that must not count as an underrun or grow the target.
 //   tests/run_audio_selftest.sh jitter
 #import <Foundation/Foundation.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -63,8 +65,10 @@ int main(void) {
         NSUInteger next = 0, underrunsAt4s = 0; BOOL marked = NO;
         double rendered = 0;   // output frames rendered so far (fractional accumulator)
         for (double t = 0; t < seconds + 0.5; t += step) {
+            [r setTestTime:t];
             while (next < packets.count) {
                 double due = next * period;
+                if (due >= 7.0 && due < 9.0) { next++; continue; }   // silence: packets never sent
                 double phase = fmod(due, stallEvery);
                 if (due > 1.0 && phase < stall) due += stall - phase;
                 if (due > t) break;
@@ -82,7 +86,8 @@ int main(void) {
         printf("underruns total %lu (first 4 s: %lu, after: %lu), target %.0f ms, dropped %lu, decode errors %lu\n",
                (unsigned long)st.underruns, (unsigned long)underrunsAt4s, (unsigned long)late, st.targetMs,
                (unsigned long)st.dropped, (unsigned long)st.decodeErrors);
-        BOOL ok = late == 0 && st.decodeErrors == 0 && st.packets == packets.count;
+        NSUInteger sent = packets.count - (NSUInteger)(2.0 / period);
+        BOOL ok = late == 0 && st.decodeErrors == 0 && st.packets + 2 >= sent && st.packets <= sent + 2;
         printf(ok ? "JITTER TEST PASSED\n" : "JITTER TEST FAILED\n");
         [r stop];
         return ok ? 0 : 1;

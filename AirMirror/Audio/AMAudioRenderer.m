@@ -19,6 +19,10 @@ typedef struct {
 static const am_jitter_profile_t kMirrorProfile = { 100, 300, 40, 200 };   // AAC-ELD with video
 static const am_jitter_profile_t kAudioProfile  = { 300, 1000, 100, 500 }; // ALAC audio-only
 static const double kShrinkAfterSec = 60, kShrinkStepMs = 20;
+// While mirroring, the iPhone sends no audio packets at all while nothing plays.
+// A queue that ran dry across a gap this long is a pause in the sound, not network
+// jitter: refill, but don't count an underrun or grow the target.
+static const double kSilenceGapSec = 0.5;
 
 @implementation AMAudioStats
 @end
@@ -48,7 +52,9 @@ static const double kShrinkAfterSec = 60, kShrinkStepMs = 20;
     BOOL _targetIsMirror;
     NSUInteger _underruns;
     CFAbsoluteTime _lastAdjust;     // last underrun or shrink
+    CFAbsoluteTime _lastPacket;     // arrival time of the previous packet
     BOOL _manualForTesting;
+    double _testNow;                // test clock (seconds), used instead of the wall clock
     AVAudioPCMBuffer *_testOutput;
 }
 
@@ -170,14 +176,21 @@ static const double kShrinkAfterSec = 60, kShrinkStepMs = 20;
 
     BOOL mirror = (ct == AMAudioCodecAAC_ELD) || _usingScreen;
     const am_jitter_profile_t *prof = mirror ? &kMirrorProfile : &kAudioProfile;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    CFAbsoluteTime now = _manualForTesting ? _testNow : CFAbsoluteTimeGetCurrent();
     if (_targetMs <= 0 || _targetIsMirror != mirror) {
         _targetMs = prof->base;
         _targetIsMirror = mirror;
         _lastAdjust = now;
     }
     double queued = (double)atomic_load(&_queuedFrames);
-    if (_playing && queued <= 0) {
+    double gap = _lastPacket > 0 ? now - _lastPacket : 0;
+    _lastPacket = now;
+    if (_playing && queued <= 0 && gap > kSilenceGapSec) {
+        // sound resumed after a pause in the stream: refill quietly
+        [_player pause];
+        _playing = NO;
+        am_log(AMLogLevelDebug, "audio resumed after %.1f s without packets", gap);
+    } else if (_playing && queued <= 0) {
         // ran dry: pause and refill instead of playing every packet the moment it lands
         [_player pause];
         _playing = NO;
@@ -238,6 +251,7 @@ static const double kShrinkAfterSec = 60, kShrinkStepMs = 20;
     os_unfair_lock_lock(&_lock);
     if (_player) [self resetQueueLocked];
     os_unfair_lock_unlock(&_lock);
+    am_log(AMLogLevelInfo, "audio flush (client FLUSH)");
 }
 
 - (void)stop {
@@ -281,6 +295,12 @@ static const double kShrinkAfterSec = 60, kShrinkStepMs = 20;
 - (void)enableManualRenderingForTesting {
     os_unfair_lock_lock(&_lock);
     _manualForTesting = YES;
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (void)setTestTime:(double)seconds {
+    os_unfair_lock_lock(&_lock);
+    _testNow = seconds;
     os_unfair_lock_unlock(&_lock);
 }
 
