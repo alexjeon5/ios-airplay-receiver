@@ -12,9 +12,9 @@ struct DebugOverlay: View {
             Text("VIDEO \(video.codec)  \(video.width)×\(video.height)")
             Text(String(format: "%.1f fps  %.0f kbps", video.fps, video.bitrateKbps))
             Text("frames \(video.frames)  dropped \(video.dropped)\(video.paused ? "  PAUSED" : "")")
-            Text("AUDIO \(audio.codec)  " + String(format: "buf %.0f ms  vol %.0f dB", audio.bufferedMs, audio.volumeDB))
-            Text("packets \(audio.packets)  err \(audio.decodeErrors)  drop \(audio.dropped)")
-            Text("conn \(model.connections)  \(model.mirroring ? "mirroring" : "idle")  port \(model.port)")
+            Text("AUDIO \(audio.codec)  " + String(format: "buf %.0f / target %.0f ms  vol %.0f dB", audio.bufferedMs, audio.targetMs, audio.volumeDB))
+            Text("packets \(audio.packets)  err \(audio.decodeErrors)  underrun \(audio.underruns)  drop \(audio.dropped)")
+            Text("conn \(model.connections)  \(model.mirroring ? "mirroring" : "idle")  port \(String(model.port))")
         }
         .font(.system(size: 13, design: .monospaced))
         .foregroundStyle(.green)

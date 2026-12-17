@@ -5,13 +5,20 @@
 #import <os/lock.h>
 #import <stdatomic.h>
 
-// Jitter buffer (first-pass A/V sync, see README "A/V sync"): playback starts once
-// kStartMs of audio is queued; if more than the max piles up (clock drift, a stall
-// on our side) packets are dropped so latency stays bounded. Mirroring needs low
-// latency to stay close to the immediately-displayed video; audio-only (ALAC) can
-// afford a deeper buffer.
-static const double kStartMsMirror = 60, kMaxMsMirror = 250;
-static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
+// Adaptive jitter buffer (see README "A/V sync").
+// Wi-Fi delivers the ~11 ms AirPlay audio packets in bursts, especially while video is
+// streaming on the same link. Playback starts once `target` ms are queued. If the
+// queue runs dry the player is paused and refilled to the target (one short pause
+// instead of a crackle of tiny gaps), and the target grows; after a stable minute it
+// shrinks again to keep latency low. A queue far above the target (clock drift) is
+// trimmed by dropping packets.
+typedef struct {
+    double base, max, step;   // target ms: start value, ceiling, increase per underrun
+    double headroom;          // queue may exceed the target by this much before dropping
+} am_jitter_profile_t;
+static const am_jitter_profile_t kMirrorProfile = { 100, 300, 40, 200 };   // AAC-ELD with video
+static const am_jitter_profile_t kAudioProfile  = { 300, 1000, 100, 500 }; // ALAC audio-only
+static const double kShrinkAfterSec = 60, kShrinkStepMs = 20;
 
 @implementation AMAudioStats
 @end
@@ -36,6 +43,13 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
     // the RTP thread, so a late packet must not re-create the decoder / re-activate the
     // audio session; the next stream's SETUP (audio_get_format) clears it.
     BOOL _closed;
+    // adaptive jitter buffer
+    double _targetMs;               // 0 = not set for the current stream
+    BOOL _targetIsMirror;
+    NSUInteger _underruns;
+    CFAbsoluteTime _lastAdjust;     // last underrun or shrink
+    BOOL _manualForTesting;
+    AVAudioPCMBuffer *_testOutput;
 }
 
 - (instancetype)init {
@@ -43,8 +57,10 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
         _lock = OS_UNFAIR_LOCK_INIT;
         _volumeDB = 0;
         _linearVolume = 1;
+#if TARGET_OS_IOS
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleInterruption:)
                                                    name:AVAudioSessionInterruptionNotification object:nil];
+#endif
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleEngineConfigChange:)
                                                    name:AVAudioEngineConfigurationChangeNotification object:nil];
     }
@@ -58,23 +74,35 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
 #pragma mark - engine (call with _lock held)
 
 - (BOOL)ensureEngineLocked {
+#if TARGET_OS_IOS
     if (!_sessionActive) {
         NSError *err = nil;
         AVAudioSession *session = AVAudioSession.sharedInstance;
         [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:0 error:&err];
         if (err) am_log(AMLogLevelWarning, "AVAudioSession setCategory: %s", err.localizedDescription.UTF8String);
-        [session setPreferredIOBufferDuration:0.005 error:nil];
+        // 20 ms IO buffer: latency comes from the jitter buffer anyway, and a tiny IO
+        // buffer risks output glitches while the video decoder is busy
+        [session setPreferredIOBufferDuration:0.02 error:nil];
         if (![session setActive:YES error:&err]) {
             am_log(AMLogLevelError, "AVAudioSession setActive failed: %s", err.localizedDescription.UTF8String);
             return NO;
         }
         _sessionActive = YES;
     }
+#endif
     if (!_engine) {
         _engine = [AVAudioEngine new];
         _player = [AVAudioPlayerNode new];
         [_engine attachNode:_player];
         AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:2];
+        if (_manualForTesting) {
+            NSError *err = nil;
+            if (![_engine enableManualRenderingMode:AVAudioEngineManualRenderingModeOffline format:fmt
+                                  maximumFrameCount:4096 error:&err]) {
+                am_log(AMLogLevelError, "manual rendering: %s", err.localizedDescription.UTF8String);
+            }
+            _testOutput = [[AVAudioPCMBuffer alloc] initWithPCMFormat:fmt frameCapacity:4096];
+        }
         [_engine connect:_player to:_engine.mainMixerNode format:fmt];
         _player.volume = _linearVolume;
         [_engine prepare];
@@ -109,6 +137,7 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
         am_log(_decoder ? AMLogLevelInfo : AMLogLevelError, "audio format: %s spf=%d usingScreen=%d%s",
                [AMAudioDecoder nameForCodec:ct].UTF8String, spf, usingScreen, _decoder ? "" : " (decoder init FAILED)");
         if (_player) [self resetQueueLocked];
+        _targetMs = 0;
     }
     os_unfair_lock_unlock(&_lock);
 }
@@ -140,9 +169,31 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
     }
 
     BOOL mirror = (ct == AMAudioCodecAAC_ELD) || _usingScreen;
-    double startFrames = (mirror ? kStartMsMirror : kStartMsAudio) * 44.1;
-    double maxFrames = (mirror ? kMaxMsMirror : kMaxMsAudio) * 44.1;
+    const am_jitter_profile_t *prof = mirror ? &kMirrorProfile : &kAudioProfile;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_targetMs <= 0 || _targetIsMirror != mirror) {
+        _targetMs = prof->base;
+        _targetIsMirror = mirror;
+        _lastAdjust = now;
+    }
     double queued = (double)atomic_load(&_queuedFrames);
+    if (_playing && queued <= 0) {
+        // ran dry: pause and refill instead of playing every packet the moment it lands
+        [_player pause];
+        _playing = NO;
+        _underruns++;
+        double old = _targetMs;
+        _targetMs = fmin(prof->max, _targetMs + prof->step);
+        _lastAdjust = now;
+        am_log(AMLogLevelInfo, "audio underrun #%lu: refilling, jitter buffer %.0f -> %.0f ms",
+               (unsigned long)_underruns, old, _targetMs);
+    } else if (_playing && now - _lastAdjust > kShrinkAfterSec && _targetMs > prof->base) {
+        _targetMs = fmax(prof->base, _targetMs - kShrinkStepMs);
+        _lastAdjust = now;
+        am_log(AMLogLevelDebug, "audio stable, jitter buffer -> %.0f ms", _targetMs);
+    }
+    double startFrames = _targetMs * 44.1;
+    double maxFrames = (_targetMs + prof->headroom) * 44.1;
     if (queued > maxFrames) {
         // too much latency built up: drop this packet (and resync if far behind)
         _dropped++;
@@ -198,11 +249,14 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
     _decoder = nil;
     _ct = 0; _spf = 0;
     _closed = YES;
+    _targetMs = 0;
     BOOL wasActive = _sessionActive;
     _sessionActive = NO;
     os_unfair_lock_unlock(&_lock);
     if (wasActive) {
+#if TARGET_OS_IOS
         [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+#endif
         am_log(AMLogLevelInfo, "audio stopped");
     }
 }
@@ -216,12 +270,34 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
     s.decodeErrors = _errors;
     s.dropped = _dropped;
     s.volumeDB = _volumeDB;
+    s.targetMs = _targetMs;
+    s.underruns = _underruns;
     os_unfair_lock_unlock(&_lock);
     return s;
 }
 
+#pragma mark - tests
+
+- (void)enableManualRenderingForTesting {
+    os_unfair_lock_lock(&_lock);
+    _manualForTesting = YES;
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (BOOL)renderForTesting:(AVAudioFrameCount)frames {
+    os_unfair_lock_lock(&_lock);
+    AVAudioEngine *engine = _engine;
+    AVAudioPCMBuffer *out = _testOutput;
+    os_unfair_lock_unlock(&_lock);
+    if (!engine || !out || !engine.isRunning) return NO;
+    NSError *err = nil;
+    AVAudioEngineManualRenderingStatus st = [engine renderOffline:MIN(frames, out.frameCapacity) toBuffer:out error:&err];
+    return st == AVAudioEngineManualRenderingStatusSuccess;
+}
+
 #pragma mark - notifications
 
+#if TARGET_OS_IOS
 - (void)handleInterruption:(NSNotification *)note {
     NSUInteger type = [note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
     am_log(AMLogLevelInfo, "audio session interruption %s", type == AVAudioSessionInterruptionTypeBegan ? "began" : "ended");
@@ -233,6 +309,7 @@ static const double kStartMsAudio = 250, kMaxMsAudio = 1000;
         os_unfair_lock_unlock(&self->_lock);
     });
 }
+#endif
 
 - (void)handleEngineConfigChange:(NSNotification *)note {
     // route change (headphones, AirPods ...): the engine stops itself; restart on next packet

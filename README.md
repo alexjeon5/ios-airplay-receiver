@@ -110,7 +110,7 @@ cd ios-airplay-receiver && scripts/build_ipa.sh
 | `scripts/prepare_uxplay.sh` | `external/UxPlay/lib`를 `build/uxplay/lib`로 복사하고 `patches/UxPlay/*.patch` 적용 (서브모듈은 건드리지 않음) |
 | `xcodegen generate` | `project.yml` → `AirMirror.xcodeproj` (`.pbxproj`는 커밋하지 않음) |
 | `scripts/build_ipa.sh` | 위 단계 전체 + `xcodebuild archive`(서명 없음) + `Payload/` zip |
-| `tests/run_audio_selftest.sh` | macOS에서 ALAC / AAC-LC / AAC-ELD 디코더 자체 테스트 |
+| `tests/run_audio_selftest.sh` | macOS에서 ALAC / AAC-LC / AAC-ELD 디코더 자체 테스트 (`jitter` 인자: 지터 버퍼 시험) |
 
 ## 구조
 
@@ -125,7 +125,7 @@ AirMirror/
   Video/             AMVideoRenderer.m      Annex-B → AVCC, 파라미터 세트 변경 감지, AVSampleBufferDisplayLayer
                      AMVideoSelfTest.m      VideoToolbox로 만든 스트림으로 렌더러 검증
   Audio/             AMAudioDecoder.m       AudioConverter (ALAC / AAC-LC / AAC-ELD, 매직 쿠키 직접 생성)
-                     AMAudioRenderer.m      AVAudioEngine + 지터 버퍼
+                     AMAudioRenderer.m      AVAudioEngine + 적응형 지터 버퍼
   App/, UI/          SwiftUI (bridging header로 Objective-C 연결)
 ```
 
@@ -135,10 +135,22 @@ AirMirror/
   `video_set_codec_and_size`는 세션당 한 번만 불리므로, 렌더러가 스트림 안의 파라미터 세트를 보고 format description을 다시 만듭니다.
 - 서비스 광고와 feature 비트는 `uxplay.cpp`의 기본값과 같습니다(H.265는 비트 42, PIN은 비트 27을 함께 켬). 모델은 `AppleTV3,2`로 알립니다.
 
-### A/V 동기화 (1차)
-영상은 디코딩되는 즉시 표시합니다(`DisplayImmediately`). 음성은 짧은 지터 버퍼를 둡니다.
-미러링 AAC-ELD는 60 ms 쌓이면 재생을 시작하고 250 ms를 넘으면 버리며, 오디오 전용 ALAC는 250 ms / 1 s입니다.
-양쪽 모두 UxPlay가 주는 `ntp_time_local`을 받고 있으므로, 공통 시계 기준 동기화는 이후 단계에서 개선할 수 있습니다.
+### A/V 동기화와 오디오 버퍼
+영상은 디코딩되는 즉시 표시합니다(`DisplayImmediately`). 음성은 **적응형 지터 버퍼**를 거칩니다.
+Wi-Fi는 영상과 같은 링크를 쓰는 동안 약 11 ms짜리 AirPlay 오디오 패킷을 몰아서 보내는 일이 잦습니다.
+
+| | 시작 목표 | 최대 | 끊길 때 늘리는 양 |
+|---|---|---|---|
+| 미러링 (AAC-ELD) | 100 ms | 300 ms | +40 ms |
+| 오디오 전용 (ALAC) | 300 ms | 1000 ms | +100 ms |
+
+- 큐가 비면 재생을 잠깐 멈추고 목표치까지 다시 채운 뒤 재생합니다. 자잘한 끊김이 반복되는 대신 한 번 짧게 멈춥니다. 그리고 목표치를 늘립니다.
+- 1분 동안 안정적이면 목표치를 20 ms씩 줄여 지연을 다시 낮춥니다.
+- 큐가 목표치보다 한참 많아지면(시계 차이 누적) 패킷을 버려 지연을 제한합니다.
+- 디버그 오버레이의 `buf / target`, `underrun`, `drop`으로 상태를 볼 수 있습니다.
+- `tests/run_audio_selftest.sh jitter`는 1.5초마다 180 ms씩 멈추는 Wi-Fi를 흉내 내 이 동작을 Mac에서 확인합니다.
+
+음성이 목표 버퍼만큼 영상보다 늦게 나오는 것이 지금 방식의 한계입니다. 양쪽 모두 UxPlay가 주는 `ntp_time_local`을 받고 있으므로, 공통 시계 기준 동기화는 이후 개선 과제입니다.
 
 ## 라이선스와 출처
 

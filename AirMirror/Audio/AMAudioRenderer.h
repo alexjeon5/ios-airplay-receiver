@@ -2,6 +2,7 @@
 // Called from UxPlay threads (audio_get_format on the RTSP thread, audio_process on the
 // RTP thread); all state is guarded by one lock.
 #import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -12,6 +13,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property NSUInteger decodeErrors;
 @property NSUInteger dropped;              // packets dropped to bound latency
 @property float volumeDB;
+@property double targetMs;                 // current adaptive jitter-buffer target
+@property NSUInteger underruns;            // times the queue ran dry (each = one short pause)
 @end
 
 @interface AMAudioRenderer : NSObject
@@ -26,6 +29,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// Stops playback and releases the decoder (connection closed).
 - (void)stop;
 - (AMAudioStats *)stats;
+
+/// Tests only (tests/audio_jitter_test.m): run the engine in offline manual-rendering
+/// mode so a test drives the output clock itself. Call before the first packet.
+- (void)enableManualRenderingForTesting;
+/// Tests only: renders `frames` of output (44.1 kHz) in manual-rendering mode.
+- (BOOL)renderForTesting:(AVAudioFrameCount)frames;
 @end
 
 NS_ASSUME_NONNULL_END
