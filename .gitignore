@@ -1,0 +1,11 @@
+# local reference clones (not part of the project)
+/reference/
+# generated build outputs
+/build/
+/Frameworks/
+/dist/
+*.xcodeproj/
+DerivedData/
+xcuserdata/
+.DS_Store
+*.ipa

@@ -1,0 +1,12 @@
+[submodule "external/UxPlay"]
+	path = external/UxPlay
+	url = https://github.com/FDH2/UxPlay.git
+	shallow = true
+[submodule "external/libplist"]
+	path = external/libplist
+	url = https://github.com/libimobiledevice/libplist.git
+	shallow = true
+[submodule "external/openssl"]
+	path = external/openssl
+	url = https://github.com/openssl/openssl.git
+	shallow = true
